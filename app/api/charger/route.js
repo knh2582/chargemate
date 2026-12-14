@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import { XMLParser } from "fast-xml-parser";
+import { normalizeStations } from "../../lib/data";
 
 export async function GET(request) {
-  // 1. 주소 뒤에 붙은 ?area=지역명 읽기 (없으면 광화문·덕수궁 기본값)
   const area = request.nextUrl.searchParams.get("area") || "광화문·덕수궁";
   const apiKey = process.env.SEOUL_API_KEY;
 
@@ -13,11 +13,9 @@ export async function GET(request) {
     );
   }
 
-  // 2. 한글·가운뎃점(·) 깨짐 방지를 위해 encodeURIComponent 사용
   const url = `http://openapi.seoul.go.kr:8088/${apiKey}/xml/citydata/1/5/${encodeURIComponent(area)}`;
 
   try {
-    // 3. 매 요청마다 최신 데이터 조회 + 8초 초과 시 응답 대기 중단
     const response = await fetch(url, {
       cache: "no-store",
       signal: AbortSignal.timeout(8000),
@@ -31,15 +29,12 @@ export async function GET(request) {
     }
 
     const xmlText = await response.text();
-
-    // 4. parseTagValue: false -> "01" 같은 충전기 ID가 숫자 1로 바뀌는 현상 방지
     const parser = new XMLParser({ parseTagValue: false });
     const parsed = parser.parse(xmlText);
 
     const root = parsed["SeoulRtd.citydata"] || parsed;
     const result = root?.RESULT;
 
-    // 5. HTTP 200이어도 내부 오류 코드(INFO-000 외)가 올 수 있어 별도 검사
     if (result?.["RESULT.CODE"] && result["RESULT.CODE"] !== "INFO-000") {
       return NextResponse.json(
         { error: result["RESULT.MESSAGE"] || "서울시 API 오류 응답" },
@@ -48,12 +43,23 @@ export async function GET(request) {
     }
 
     const cityData = root?.CITYDATA;
-    const rawChargers = cityData?.CHARGER_STTS?.CHARGER_STTS ?? cityData?.CHARGER_STTS ?? null;
+    const rawChargers =
+      cityData?.CHARGER_STTS?.CHARGER_STTS ?? cityData?.CHARGER_STTS ?? null;
+    const fetchedAt = new Date().toISOString();
+
+    const rawCount = Array.isArray(rawChargers)
+      ? rawChargers.length
+      : rawChargers
+        ? 1
+        : 0;
+    const stations = normalizeStations(rawChargers, fetchedAt);
 
     return NextResponse.json({
       area: cityData?.AREA_NM || area,
-      fetchedAt: new Date().toISOString(),
-      rawChargers,
+      fetchedAt,
+      rawCount,
+      stationCount: stations.length,
+      stations,
     });
   } catch (err) {
     return NextResponse.json(
