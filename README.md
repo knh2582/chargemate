@@ -1,36 +1,163 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://github.com/vercel/next.js/tree/canary/packages/create-next-app).
+# ChargeMate
 
-## Getting Started
+서울시 실시간 전기차 충전기 상태 데이터를 활용하여 차량 조건에 맞는 충전소를 추천하고, 이동 중 다른 차량이 충전기를 먼저 선점했을 경우 대체 가능성을 분석하는 웹 서비스임.
 
-First, run the development server:
+- **배포 URL:** https://chargemate-theta.vercel.app
+- **GitHub 저장소:** https://github.com/knh2582/chargemate
+
+---
+
+## 1. 문제 정의 및 기획 배경
+
+기존 전기차 충전소 조회 서비스는 충전소별 전체 충전기 수와 현재 사용 가능한 충전기 수를 중심으로 정보를 제공함. 하지만 실제 이용자가 충전소를 이용하는 과정에서는 다음과 같은 문제가 발생할 수 있음.
+
+1. 사용 가능한 충전기가 여러 대 있더라도 내 차량의 충전 방식(DC콤보, AC완속 등)과 호환되는 충전기가 1기뿐이라면, 이동 중 다른 차량이 해당 충전기를 먼저 사용할 경우 대체할 수 있는 충전기가 없음.
+2. 공공데이터 원본에서 동일한 충전소(`STAT_ID`)가 여러 항목으로 분리되어 있는 경우가 있음(예: 강남역 조회 시 원본 48건 중 동일 충전소 분리 항목을 통합하면 44곳). 또한 이용 제한 여부(`STAT_LIMITYN`)는 `N`으로 표기되어 있지만, 상세 설명(`STAT_LIMITDETAIL`)에는 `입주민 전용`으로 기재되어 있는 등 데이터 간 불일치가 존재함(예: 강남 GT타워이스트).
+3. 동반 이동 등으로 전기차 2대를 동시에 충전해야 하는 경우, 하나의 급속 충전기가 여러 커넥터(`DC차데모+AC3상+DC콤보`)를 지원하기 때문에 단순히 호환되는 충전기 수만 비교하면 동일한 충전기가 두 차량에 중복 배정되는 문제가 발생할 수 있음.
+
+이러한 문제를 해결하기 위해 서울시 실시간 도시데이터(`CHARGER_STTS`)를 서버에서 정제하고, 다음과 같은 기능을 구현함.
+
+- 차량의 충전 방식에 따른 호환 충전기 배정
+- 충전기 1기 선점 시 대체 가능성 분석 및 등급 분류
+- 선택 지역의 중심 좌표를 기준으로 직선거리 계산
+- 버튼을 통한 충전기 선점 가정 시뮬레이션
+
+이를 통해 이용자가 충전소에 도착한 후 충전하지 못하고 다른 충전소로 이동해야 하는 상황을 줄이는 것을 목표로 함.
+
+---
+
+## 2. 사용 기술 및 시스템 구조
+
+### 2.1 사용 기술
+
+| 구분 | 사용 기술 |
+| :--- | :--- |
+| 프레임워크 | Next.js (App Router, JavaScript) |
+| 스타일링 | Tailwind CSS |
+| XML 파싱 | `fast-xml-parser` |
+| 데이터 출처 | 서울 열린데이터광장 「서울시 실시간 도시데이터(`CHARGER_STTS`)」 |
+| 배포 환경 | Vercel (서울 리전 `icn1` 설정) |
+
+### 2.2 시스템 구조 및 선정 이유
+
+서울시 Open API는 `HTTP(8088 포트)`를 통해 XML 형식의 데이터를 반환하며, 요청 URL에 인증키를 포함해야 함. 브라우저에서 API를 직접 호출할 경우 인증키가 노출되고, HTTPS 환경에서는 혼합 콘텐츠(Mixed Content)로 인해 요청이 차단될 수 있음.
+
+이를 방지하기 위해 Next.js의 API Route(`app/api/charger/route.js`)를 프록시 서버로 사용하여 서버 측에서만 서울시 Open API를 호출하도록 구성함.
+
+또한 국내 공공 API의 응답 지연을 줄이기 위해 `vercel.json`에서 Vercel 서버의 리전을 서울(`icn1`)로 지정함. 서버의 기본 시간대(UTC)와 서울시 API에서 제공하는 시각(KST)의 차이로 인해 충전 경과시간 계산 시 9시간의 오차가 발생할 수 있으므로, 시각 데이터에 `+09:00` 오프셋을 명시적으로 적용함.
+
+---
+
+## 3. 파일 및 주요 함수 설명
+
+### 3.1 `app/api/charger/route.js`
+서울시 Open API를 호출하고 수집한 데이터를 정제하여 클라이언트에 전달하는 파일임.
+
+- **`GET(request)`**
+  - 쿼리 파라미터 `area`를 전달받아 서울시 실시간 도시데이터 XML을 요청함.
+  - `cache: "no-store"`를 적용하고 요청 타임아웃을 8초로 설정함.
+  - `XMLParser({ parseTagValue: false })`를 사용하여 원본 데이터의 문자열 형태를 유지한 상태로 파싱함.
+  - `RESULT.CODE`를 확인하여 API 오류 응답을 처리함.
+  - `normalizeStations()`를 통해 데이터를 정제한 후 `rawCount`, `stationCount`, `stations`를 포함한 JSON 데이터를 반환함.
+
+### 3.2 `app/lib/data.js`
+API에서 수집한 원본 데이터의 형식을 통일하고, 중복 및 이상 데이터를 처리하는 파일임.
+
+- **`toArray(value)`**
+  - XML 파싱 결과에서 항목이 1개인 경우 객체로 반환되고, 여러 개인 경우 배열로 반환되는 문제를 처리함.
+  - 항목 수와 관계없이 항상 배열 형태로 변환함.
+- **`parseChargerTypes(typeText)`**
+  - `"DC차데모+AC3상+DC콤보"`와 같이 여러 충전 방식이 포함된 문자열을 `+`를 기준으로 분리함.
+  - 차량의 충전 방식과 호환 여부를 비교할 수 있도록 배열 형태로 변환함.
+- **`getElapsedMinutes(startTime, nowIso)`**
+  - 충전 중인 충전기의 충전 시작 시각(`NOWTSDT`)에 `+09:00`을 적용함.
+  - 현재 시각과 충전 시작 시각의 차이를 분 단위로 계산함.
+  - 계산 결과가 음수이거나 잘못된 값인 경우 `null`을 반환함.
+- **`normalizeStations(rawChargers, fetchedAt)`**
+  - `STAT_ID`를 기준으로 여러 항목으로 분리된 동일 충전소를 하나로 통합함.
+  - 동일 충전소 내에서 `CHARGER_ID`가 중복되는 충전기를 제거함.
+  - `STAT_LIMITYN`이 `"N"`이더라도 `STAT_LIMITDETAIL`에 `"입주민"`, `"전용"`, `"거주자"`, `"제한"` 등의 키워드가 포함되어 있으면 이용 제한 시설로 보정함.
+  - `STAT_Y`(위도 37~38)와 `STAT_X`(경도 126~128)의 유효 범위를 검사하고, 누락되거나 범위를 벗어난 좌표는 `null`로 처리함.
+
+### 3.3 `app/lib/recommend.js`
+차량의 충전 방식에 따른 충전기 배정, 대체 가능성 분석, 거리 계산 및 추천 순위 정렬을 담당하는 파일임.
+
+- **`AREA_CENTERS` 및 `calculateDistanceMeters(lat1, lng1, lat2, lng2)`**
+  - 조회 가능한 10개 거점의 중심 좌표를 정의함.
+  - 선택한 지역의 중심 좌표와 충전소 좌표 사이의 직선거리를 계산함.
+  - 서울의 위도(북위 37.5°)를 고려하여 다음과 같이 보정한 피타고라스 식을 사용함.
+    - 위도 1° ≈ 111,000m
+    - 경도 1° ≈ 111,000 × cos(37.5°)m
+- **`findPair(chargers, typeA, typeB)`**
+  - 충전기를 표기 출력 기준으로 내림차순 정렬함.
+  - 이중 `for`문을 사용하여 두 차량의 충전 방식과 호환되는 사용 가능 충전기 조합을 탐색함.
+  - `i !== j` 조건을 통해 동일한 충전기가 두 차량에 중복 배정되지 않도록 함.
+- **`analyzeSingleCar(station, typeA, excludedIds)`**
+  - 차량 1대를 기준으로 호환되는 사용 가능 충전기 수를 확인하고 등급과 추천 사유를 산출함.
+
+| 등급 | 판단 기준 |
+| :--- | :--- |
+| 여유 | 호환되는 사용 가능 충전기가 2기 이상인 경우 |
+| 주의 | 호환되는 사용 가능 충전기가 1기인 경우 (핵심 충전기 표시) |
+| 불가 | 호환되는 사용 가능 충전기가 없는 경우 |
+
+- **`analyzeTwoCars(station, typeA, typeB, excludedIds)`**
+  - 두 차량에 서로 다른 충전기를 동시에 배정할 수 있는 조합을 탐색함.
+  - 호환되는 충전기를 하나씩 제외하면서 두 차량의 동시 배정이 가능한지 확인함.
+  - 특정 충전기를 제외했을 때 동시 배정이 불가능해지는 경우 해당 충전기를 핵심 충전기(`criticalChargerIds`)로 분류함.
+- **`recommendStations(stations, options)`**
+  - 이용 제한 시설 제외 옵션에 따라 충전소를 필터링함.
+  - 선점 시뮬레이션에서 제외한 충전기 목록(`excludedMap`)을 추천 결과에 반영함.
+  - 사용자가 선택한 다음의 정렬 기준에 따라 충전소 추천 순위를 결정함.
+    - 대체 가능성 우선
+    - 가까운 거리 우선
+    - 최고 표기 출력 우선
+
+### 3.4 `app/page.js` 및 `app/ui/`
+사용자 입력을 처리하고 충전소 추천 결과 및 개별 충전기 정보를 화면에 표시하는 파일임.
+
+- **`app/page.js`**
+  - 조회 지역 변경 시 즉시 데이터를 조회하고, 5분(300,000ms) 간격으로 데이터를 자동 갱신함.
+  - `compareStations()`를 사용하여 직전 조회 결과와 현재 조회 결과를 비교하고 충전기 상태 변화를 감지함.
+  - API 오류가 발생하더라도 직전에 정상적으로 조회한 데이터를 화면에 유지함.
+- **`app/ui/SearchForm.js`**
+  - 조회 지역(10개 지역), 차량 1대/2대 모드, 차량별 충전 방식, 정렬 우선순위, 이용 제한 시설 제외 여부를 설정할 수 있도록 구현함.
+- **`app/ui/StationCard.js`**
+  - 추천 순위, 대체 가능성 등급, 지역 중심 기준 직선거리, 운영시간, 주차비 및 분석 사유를 카드 형태로 표시함.
+  - 운영시간이 24시간이 아닌 경우 주의 표시를 추가함.
+- **`app/ui/ChargerList.js`**
+  - 개별 충전기의 상태, 표기 출력, 상태 변경 시각 및 충전 경과시간을 표시함.
+  - `다른 차 사용 가정` 버튼을 통해 특정 충전기를 다른 차량이 먼저 사용한 상황을 가정하고, 추천 순위 변화를 실시간으로 확인할 수 있도록 구현함.
+
+---
+
+## 4. 실행 방법 (로컬 환경)
+
+### 1) 패키지 설치
+
+```bash
+npm install
+```
+
+### 2) 개발 서버 실행
 
 ```bash
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+개발 서버 실행 후 브라우저에서 `http://localhost:3000`에 접속함.
 
-You can start editing the page by modifying `app/page.js`. The page auto-updates as you edit the file.
+---
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## 5. 한계점 및 안내
 
-## Learn More
+- 충전소까지의 거리는 선택한 지역의 중심 좌표를 기준으로 계산한 직선거리이므로 실제 도로 주행거리와 차이가 있을 수 있음.
+- 충전 경과시간은 API에서 제공하는 충전 시작 시각을 기준으로 계산한 경과시간(분)이며, 충전 종료를 예측한 시간이 아님.
+- 공개된 충전기 운영 상태 데이터(약 5분 주기 갱신)를 기반으로 분석하므로 현장의 주차 공간, 실제 충전 속도 및 충전소 도착 시점의 충전기 이용 가능 여부를 보장하지 않음.
 
-To learn more about Next.js, take a look at the following resources:
+---
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## 6. AI 도구 활용 내역
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- 서비스 기획, 서울시 API의 실제 응답 데이터 구조 확인(충전소 중복, 데이터 표기 불일치, KST 시차 확인), 충전소 추천 및 정렬 기준 설계, 로컬 환경 및 Vercel 배포 환경에서의 동작 검증은 직접 수행함.
+- XML 파싱 코드의 기본 구조 작성, Tailwind CSS를 활용한 카드 레이아웃 구성, 예외 상황 처리(좌표 누락, 타임아웃, 충전기 상태 변화 비교) 과정에서 AI 도구의 도움을 부분적으로 활용함. 제안받은 내용을 검토한 후 프로젝트 구현에 반영함.
